@@ -309,7 +309,7 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 			db.recordSQLCall("ApplyUpdates", "Delete", startTime, err)
 		}
 		if err != nil {
-			logger.Errorf("Error in batch sql write. err:%+v", err)
+			logger.Errorf("Error in batch sql write for block %v. err:%+v", height, err)
 			return err
 		}
 	}
@@ -323,7 +323,7 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 		*/
 		if !db.litePeerEnabled {
 			if err := db.redisSchema.SetHeight(height.BlockNum); err != nil {
-				logger.Errorf("failed to zset height : %+v", err)
+				logger.Errorf("block %d is committed to SQL, but setting its redis height failed: %+v", height.BlockNum, err)
 				return err
 			}
 		}
@@ -347,13 +347,10 @@ func (db *versionedDB) recordSQLCall(methodName, callType string, startTime time
 func (db *versionedDB) GetLatestSavePoint() (*version.Height, error) {
 	startTime := time.Now()
 	versionedValue, err := db.sqlSchema.Get(savePointKey)
+	db.recordSQLCall("GetLatestSavePoint", "GetLifecycleKeys", startTime, err)
 	if err != nil {
-		db.metrics.DBCallSql.With("method_name", "GetLatestSavePoint", "call_type", "GetLifecycleKeys", "status", "fail").Add(1)
-		db.metrics.DBCallTimeSQL.With("method_name", "GetLatestSavePoint", "call_type", "GetLifecycleKeys", "status", "fail").Observe(time.Since(startTime).Seconds())
 		return nil, err
 	}
-	db.metrics.DBCallSql.With("method_name", "GetLatestSavePoint", "call_type", "GetLifecycleKeys", "status", "success").Add(1)
-	db.metrics.DBCallTimeSQL.With("method_name", "GetLatestSavePoint", "call_type", "GetLifecycleKeys", "status", "success").Observe(time.Since(startTime).Seconds())
 	if versionedValue == nil {
 		return nil, nil
 	}

@@ -65,6 +65,7 @@ type SqlSchema interface {
 	Exec([]string) error
 	GetVersions(keys []*statedb.CompositeKey) (map[statedb.CompositeKey]*version.Height, error)
 	// DRUNIX : writes the upserts and deletes of one block in one transaction, so either all of them are committed or none is.
+	// The keys are encoded data keys (encodeDataKey output) or the savepoint and lifecycle keys.
 	WriteBatch(upserts map[string]*statedb.VersionedValue, deletes []string) error
 	// DRUNIX : returns the value of each key in the order given, nil for an absent key, reading each table with one query per batch of keys.
 	GetMultiple(keys []string) ([]*statedb.VersionedValue, error)
@@ -243,20 +244,17 @@ func (sql *sqlSchema) Set(data map[string]*statedb.VersionedValue) error {
 	var wg sync.WaitGroup
 
 	for table, batch := range tableBatchedData {
-		keys := []string{}
-		for key := range batch[0][0] {
-			keys = append(keys, key)
-		}
+		onConflict := upsertClause(parsedData[table])
 		for _, data := range batch {
 			wg.Add(1)
-			go func(table string, data []map[string]interface{}, keys []string) {
-				err := sql.Client.Clauses(clause.OnConflict{UpdateAll: true, DoUpdates: clause.AssignmentColumns(keys), Columns: []clause.Column{{Name: "key"}}}).Table(table).Create(&data).Error
+			go func(table string, data []map[string]interface{}) {
+				err := sql.Client.Clauses(onConflict).Table(table).Create(&data).Error
 				if err != nil {
 					logger.Errorf("SQL SET err: %v\n", err)
 				}
 				errorCh <- err
 				wg.Done()
-			}(table, data, keys)
+			}(table, data)
 		}
 	}
 
@@ -369,6 +367,27 @@ func (sql *sqlSchema) buildRow(table string, key string, value *statedb.Versione
 	return sql.filterKeys(table, data)
 }
 
+// upsertClause returns the ON CONFLICT clause that writes rows into their table:
+// on a key that exists, it updates every column that any of the rows carries,
+// not only the columns of the first row. The key column is the conflict target
+// and is left as it is.
+func upsertClause(rows []map[string]interface{}) clause.OnConflict {
+	columnSet := make(map[string]struct{})
+	for _, row := range rows {
+		for column := range row {
+			if column != "key" {
+				columnSet[column] = struct{}{}
+			}
+		}
+	}
+	columns := slices.Sorted(maps.Keys(columnSet))
+	if len(columns) == 0 {
+		// With no column to update, the clause would become DO NOTHING.
+		columns = []string{"key"}
+	}
+	return clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns(columns)}
+}
+
 // writeBatchAttempts is how many times WriteBatch runs its transaction when the
 // database aborts it with an error that asks for a retry.
 const writeBatchAttempts = 3
@@ -446,16 +465,7 @@ func (sql *sqlSchema) WriteBatch(upserts map[string]*statedb.VersionedValue, del
 
 		for _, table := range slices.Sorted(maps.Keys(rowsByTable)) {
 			rows := rowsByTable[table]
-			// On conflict, update every column that any of the block's rows for
-			// this table carries, not only the columns of its first row.
-			columnSet := make(map[string]struct{})
-			for _, row := range rows {
-				for column := range row {
-					columnSet[column] = struct{}{}
-				}
-			}
-			columns := slices.Sorted(maps.Keys(columnSet))
-			onConflict := clause.OnConflict{UpdateAll: true, DoUpdates: clause.AssignmentColumns(columns), Columns: []clause.Column{{Name: "key"}}}
+			onConflict := upsertClause(rows)
 			for _, batch := range inBatches(rows, sql.Batchsize) {
 				if err := tx.Clauses(onConflict).Table(table).Create(&batch).Error; err != nil {
 					return fmt.Errorf("failed to write to %s: %w", table, err)
@@ -466,6 +476,10 @@ func (sql *sqlSchema) WriteBatch(upserts map[string]*statedb.VersionedValue, del
 		return nil
 	}
 
+	// An error at COMMIT other than 40001 or 40P01 (a dropped connection, a
+	// timeout) leaves the outcome unknown: the block, savepoint included, may
+	// have committed. The caller restarts from the savepoint in the database,
+	// which names this block only if its rows committed with it.
 	var err error
 	for attempt := 1; ; attempt++ {
 		err = sql.Client.Transaction(writeBlock)

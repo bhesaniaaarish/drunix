@@ -9,6 +9,7 @@ package statesqldb
 import (
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -317,6 +318,30 @@ func TestApplyUpdatesCreatesTheTableOfANewNamespaceOnce(t *testing.T) {
 		block.Delete("assets", "x2", version.NewHeight(1, 1))
 		require.NoError(t, env.db.ApplyUpdates(block, version.NewHeight(1, 1)))
 		env.requireValue(t, "assets", "x1", `{"owner":"a1"}`, 1, 0)
+	}
+}
+
+func TestConcurrentReadsOfANewNamespaceCreateItsTableOnce(t *testing.T) {
+	// Endorsements read a namespace while blocks are committed to it. Reading a
+	// namespace that has no table yet creates the table, so concurrent first
+	// reads must not each try to create it.
+	for i := 0; i < 5; i++ {
+		env := newSQLTestEnv(t, 100)
+		var wg sync.WaitGroup
+		errs := make(chan error, 16)
+		for g := 0; g < cap(errs); g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := env.db.GetState("fresh", "k")
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
 	}
 }
 

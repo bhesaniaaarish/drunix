@@ -217,3 +217,33 @@ func TestInBatches(t *testing.T) {
 	require.Len(t, batches[1], 100)
 	require.Len(t, batches[2], 50)
 }
+
+func TestUpsertClauseUpdatesEveryColumnOfTheRowsButTheKey(t *testing.T) {
+	onConflict := upsertClause([]map[string]interface{}{
+		{"key": []byte("a"), "block_number": 1, "colour": "red"},
+		{"key": []byte("b"), "block_number": 1, "size": 7},
+	})
+
+	require.Equal(t, "key", onConflict.Columns[0].Name)
+	require.False(t, onConflict.UpdateAll)
+	var updated []string
+	for _, assignment := range onConflict.DoUpdates {
+		updated = append(updated, assignment.Column.Name)
+	}
+	require.Equal(t, []string{"block_number", "colour", "size"}, updated)
+}
+
+func TestUpsertClauseNeverBecomesDoNothing(t *testing.T) {
+	onConflict := upsertClause([]map[string]interface{}{{"key": []byte("a")}})
+
+	require.Len(t, onConflict.DoUpdates, 1)
+	require.Equal(t, "key", onConflict.DoUpdates[0].Column.Name)
+}
+
+func TestWriteBatchWithNothingToWriteDoesNotTouchTheDatabase(t *testing.T) {
+	// The schema has no database client, so any query would panic.
+	schema := &sqlSchema{}
+
+	require.NoError(t, schema.WriteBatch(nil, nil))
+	require.NoError(t, schema.WriteBatch(map[string]*statedb.VersionedValue{}, []string{}))
+}
