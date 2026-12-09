@@ -42,11 +42,14 @@ type sqlSchema struct {
 	*sqlClient
 	schema           string
 	tableColumnCache map[string][]string
-	cache            sync.Map
-	peerid           string
-	litePeerEnabled  bool
-	SqlBatcher       SqlBatcher
-	tableCache       TableCache
+	// updateColumnCache holds, per table, the columns that a write to an
+	// existing row sets; see updateColumns.
+	updateColumnCache map[string][]string
+	cache             sync.Map
+	peerid            string
+	litePeerEnabled   bool
+	SqlBatcher        SqlBatcher
+	tableCache        TableCache
 }
 
 type SqlClient interface {
@@ -95,13 +98,14 @@ func (sql *sqlClient) NewSchema(schema string, peerid string, litePeerEnabled bo
 	}
 
 	sqlschema := &sqlSchema{
-		sqlClient:        sql,
-		schema:           schema,
-		tableColumnCache: make(map[string][]string),
-		cache:            sync.Map{},
-		peerid:           strings.ToLower(strings.ReplaceAll(peerid, ".", "_")),
-		litePeerEnabled:  litePeerEnabled,
-		tableCache:       cachedTables,
+		sqlClient:         sql,
+		schema:            schema,
+		tableColumnCache:  make(map[string][]string),
+		updateColumnCache: make(map[string][]string),
+		cache:             sync.Map{},
+		peerid:            strings.ToLower(strings.ReplaceAll(peerid, ".", "_")),
+		litePeerEnabled:   litePeerEnabled,
+		tableCache:        cachedTables,
 	}
 
 	sqlschema.SqlBatcher = NewSqlBatcher(sqlschema)
@@ -243,8 +247,17 @@ func (sql *sqlSchema) Set(data map[string]*statedb.VersionedValue) error {
 	errorCh := make(chan error, workerCount)
 	var wg sync.WaitGroup
 
+	onConflicts := make(map[string]clause.OnConflict, len(parsedData))
+	for table, rows := range parsedData {
+		columns, err := sql.updateColumns(table)
+		if err != nil {
+			return err
+		}
+		onConflicts[table] = upsertClause(rows, columns)
+	}
+
 	for table, batch := range tableBatchedData {
-		onConflict := upsertClause(parsedData[table])
+		onConflict := onConflicts[table]
 		for _, data := range batch {
 			wg.Add(1)
 			go func(table string, data []map[string]interface{}) {
@@ -367,12 +380,19 @@ func (sql *sqlSchema) buildRow(table string, key string, value *statedb.Versione
 	return sql.filterKeys(table, data)
 }
 
-// upsertClause returns the ON CONFLICT clause that writes rows into their table:
-// on a key that exists, it updates every column that any of the rows carries,
-// not only the columns of the first row. The key column is the conflict target
-// and is left as it is.
-func upsertClause(rows []map[string]interface{}) clause.OnConflict {
+// upsertClause returns the ON CONFLICT clause that writes rows into their table.
+// On a key that exists, it sets every column of the table that a write may set
+// (tableColumns, see updateColumns) and every column that any of the rows
+// carries. A column that a row's value lacks gets NULL or its default, so the
+// columns of a row always mirror its current value and never keep a field from
+// an earlier value. The key column is the conflict target and is left as it is.
+func upsertClause(rows []map[string]interface{}, tableColumns []string) clause.OnConflict {
 	columnSet := make(map[string]struct{})
+	for _, column := range tableColumns {
+		if column != "key" {
+			columnSet[column] = struct{}{}
+		}
+	}
 	for _, row := range rows {
 		for column := range row {
 			if column != "key" {
@@ -386,6 +406,35 @@ func upsertClause(rows []map[string]interface{}) clause.OnConflict {
 		columns = []string{"key"}
 	}
 	return clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns(columns)}
+}
+
+// updateColumns returns the columns of a table that a write to an existing row
+// sets: every column except the key and generated columns, which ON CONFLICT
+// may only set to their default. information_schema.columns.is_generated is
+// 'NEVER' for every column on PostgreSQL 11, and so on YugabyteDB versions
+// based on it, and 'ALWAYS' for a generated column from PostgreSQL 12 on. Like
+// tableColumnCache, the result is cached per table.
+func (sql *sqlSchema) updateColumns(table string) ([]string, error) {
+	if columns, ok := sql.updateColumnCache[table]; ok {
+		return columns, nil
+	}
+	tableSplit := strings.Split(table, ".")
+	if len(tableSplit) != 2 {
+		return nil, errors.New("invalid table name, schema not found in table name")
+	}
+	var columns []string
+	err := sql.Client.Raw(
+		"SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name <> 'key' AND is_generated <> 'ALWAYS'",
+		sql.schema, tableSplit[1],
+	).Scan(&columns).Error
+	if err != nil {
+		return nil, err
+	}
+	if sql.updateColumnCache == nil {
+		sql.updateColumnCache = make(map[string][]string)
+	}
+	sql.updateColumnCache[table] = columns
+	return columns, nil
 }
 
 // writeBatchAttempts is how many times WriteBatch runs its transaction when the
@@ -442,6 +491,16 @@ func (sql *sqlSchema) WriteBatch(upserts map[string]*statedb.VersionedValue, del
 		rowsByTable[table] = append(rowsByTable[table], row)
 	}
 
+	// The columns of each table are read here too, before the transaction.
+	onConflicts := make(map[string]clause.OnConflict, len(rowsByTable))
+	for table, rows := range rowsByTable {
+		columns, err := sql.updateColumns(table)
+		if err != nil {
+			return err
+		}
+		onConflicts[table] = upsertClause(rows, columns)
+	}
+
 	keysByTable := make(map[string][][]byte)
 	for _, key := range slices.Sorted(slices.Values(deletes)) {
 		table, _, err := sql.GetTable(key)
@@ -465,7 +524,7 @@ func (sql *sqlSchema) WriteBatch(upserts map[string]*statedb.VersionedValue, del
 
 		for _, table := range slices.Sorted(maps.Keys(rowsByTable)) {
 			rows := rowsByTable[table]
-			onConflict := upsertClause(rows)
+			onConflict := onConflicts[table]
 			for _, batch := range inBatches(rows, sql.Batchsize) {
 				if err := tx.Clauses(onConflict).Table(table).Create(&batch).Error; err != nil {
 					return fmt.Errorf("failed to write to %s: %w", table, err)

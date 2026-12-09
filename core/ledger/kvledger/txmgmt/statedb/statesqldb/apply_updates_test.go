@@ -222,7 +222,7 @@ func TestUpsertClauseUpdatesEveryColumnOfTheRowsButTheKey(t *testing.T) {
 	onConflict := upsertClause([]map[string]interface{}{
 		{"key": []byte("a"), "block_number": 1, "colour": "red"},
 		{"key": []byte("b"), "block_number": 1, "size": 7},
-	})
+	}, nil)
 
 	require.Equal(t, "key", onConflict.Columns[0].Name)
 	require.False(t, onConflict.UpdateAll)
@@ -233,8 +233,20 @@ func TestUpsertClauseUpdatesEveryColumnOfTheRowsButTheKey(t *testing.T) {
 	require.Equal(t, []string{"block_number", "colour", "size"}, updated)
 }
 
+func TestUpsertClauseAlsoUpdatesTheTableColumnsTheRowsLack(t *testing.T) {
+	onConflict := upsertClause([]map[string]interface{}{
+		{"key": []byte("a"), "block_number": 1, "colour": "red"},
+	}, []string{"block_number", "colour", "status"})
+
+	var updated []string
+	for _, assignment := range onConflict.DoUpdates {
+		updated = append(updated, assignment.Column.Name)
+	}
+	require.Equal(t, []string{"block_number", "colour", "status"}, updated)
+}
+
 func TestUpsertClauseNeverBecomesDoNothing(t *testing.T) {
-	onConflict := upsertClause([]map[string]interface{}{{"key": []byte("a")}})
+	onConflict := upsertClause([]map[string]interface{}{{"key": []byte("a")}}, nil)
 
 	require.Len(t, onConflict.DoUpdates, 1)
 	require.Equal(t, "key", onConflict.DoUpdates[0].Column.Name)

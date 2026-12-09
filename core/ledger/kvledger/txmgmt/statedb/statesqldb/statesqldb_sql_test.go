@@ -558,6 +558,47 @@ func TestGetStateMultipleKeysSplitsLargeReadsByBatchSize(t *testing.T) {
 	}
 }
 
+func TestApplyUpdatesClearsAColumnTheNewValueNoLongerHas(t *testing.T) {
+	// db_value holds the whole value and the other columns mirror its fields,
+	// so a field the new value lacks must not keep its old column value, even
+	// when no row of the block carries that column.
+	env := newSQLTestEnv(t, 100)
+	env.createTable(t, "assets")
+	env.exec(t, `ALTER TABLE %s ADD COLUMN status text`, env.table("assets"))
+
+	block1 := statedb.NewUpdateBatch()
+	block1.Put("assets", "x1", []byte(`{"status":"active"}`), version.NewHeight(1, 0))
+	require.NoError(t, env.db.ApplyUpdates(block1, version.NewHeight(1, 0)))
+
+	block2 := statedb.NewUpdateBatch()
+	block2.Put("assets", "x1", []byte(`{"owner":"o"}`), version.NewHeight(2, 0))
+	require.NoError(t, env.db.ApplyUpdates(block2, version.NewHeight(2, 0)))
+
+	env.requireValue(t, "assets", "x1", `{"owner":"o"}`, 2, 0)
+	require.Nil(t, env.status(t, "x1"))
+}
+
+func TestApplyUpdatesRewritesARowOfATableWithAGeneratedColumn(t *testing.T) {
+	// ON CONFLICT may only set a generated column to its default, so the
+	// clause must leave it out; the database recomputes it.
+	env := newSQLTestEnv(t, 100)
+	env.createTable(t, "assets")
+	env.exec(t, `ALTER TABLE %s ADD COLUMN status text`, env.table("assets"))
+	env.exec(t, `ALTER TABLE %s ADD COLUMN status_upper text GENERATED ALWAYS AS (upper(status)) STORED`, env.table("assets"))
+
+	block1 := statedb.NewUpdateBatch()
+	block1.Put("assets", "x1", []byte(`{"status":"active"}`), version.NewHeight(1, 0))
+	require.NoError(t, env.db.ApplyUpdates(block1, version.NewHeight(1, 0)))
+
+	block2 := statedb.NewUpdateBatch()
+	block2.Put("assets", "x1", []byte(`{"status":"frozen"}`), version.NewHeight(2, 0))
+	require.NoError(t, env.db.ApplyUpdates(block2, version.NewHeight(2, 0)))
+
+	var upper string
+	require.NoError(t, env.client.Raw(fmt.Sprintf(`SELECT status_upper FROM %s WHERE key = ?`, env.table("assets")), encodeDataKey("assets", "x1")).Row().Scan(&upper))
+	require.Equal(t, "FROZEN", upper)
+}
+
 func TestApplyUpdatesKeepsEachRowsColumnsAcrossBatches(t *testing.T) {
 	// A batch size of 1 writes each row in its own INSERT. The ON CONFLICT clause
 	// names the columns of every row of the table in the block, so the write of x2
