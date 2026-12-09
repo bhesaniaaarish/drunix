@@ -8,17 +8,25 @@ on:
   pull_request:
     paths:
       - "core/ledger/kvledger/txmgmt/statedb/statesqldb/**"
+      - "go.mod"
+      - "go.sum"
       - ".github/workflows/statesqldb-tests.yml"
   push:
     branches:
       - main
     paths:
       - "core/ledger/kvledger/txmgmt/statedb/statesqldb/**"
+      - "go.mod"
+      - "go.sum"
       - ".github/workflows/statesqldb-tests.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -56,18 +64,18 @@ jobs:
         shell: bash
         run: |
           go test -race -count=1 -v "$PKG" | tee test.log
-          if grep -a -- "--- SKIP" test.log; then
+          if grep -aE -- "^[[:space:]]*--- SKIP" test.log; then
             echo "Database tests were skipped; they must run in this job." >&2
             exit 1
           fi
 
-      - name: Test without prepared statements
+      - name: Test without prepared statements and with the race detector
         shell: bash
         env:
           DRUNIX_TEST_SQLDB_PREPARE_STMT: "false"
         run: |
-          go test -count=1 -v "$PKG" | tee test.log
-          if grep -a -- "--- SKIP" test.log; then
+          go test -race -count=1 -v "$PKG" | tee test.log
+          if grep -aE -- "^[[:space:]]*--- SKIP" test.log; then
             echo "Database tests were skipped; they must run in this job." >&2
             exit 1
           fi
