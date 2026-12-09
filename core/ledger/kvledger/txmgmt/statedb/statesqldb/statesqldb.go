@@ -323,6 +323,9 @@ func (db *versionedDB) ApplyUpdates(batch *statedb.UpdateBatch, height *version.
 		*/
 		if !db.litePeerEnabled {
 			if err := db.redisSchema.SetHeight(height.BlockNum); err != nil {
+				// The block is durable in SQL and its savepoint names it, so it is
+				// not replayed after a restart, and the next block's SetHeight moves
+				// the redis height on. Replaying a missed height at startup is #8.
 				logger.Errorf("block %d is committed to SQL, but setting its redis height failed: %+v", height.BlockNum, err)
 				return err
 			}

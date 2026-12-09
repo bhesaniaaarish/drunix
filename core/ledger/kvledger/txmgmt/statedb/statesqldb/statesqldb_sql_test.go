@@ -128,6 +128,14 @@ func (e *sqlTestEnv) requireAbsent(t *testing.T, ns, key string) {
 	require.Nil(t, value, "%s/%s should not exist", ns, key)
 }
 
+// status reads the status column of an asset row.
+func (e *sqlTestEnv) status(t *testing.T, key string) *string {
+	t.Helper()
+	var value *string
+	require.NoError(t, e.client.Raw(fmt.Sprintf(`SELECT status FROM %s WHERE key = ?`, e.table("assets")), encodeDataKey("assets", key)).Row().Scan(&value))
+	return value
+}
+
 // storedLifecycleValue reads a row of the lifecycle table from the database
 // itself, past the in-memory cache. It returns nil for an absent row.
 func (e *sqlTestEnv) storedLifecycleValue(t *testing.T, encodedKey string) []byte {
@@ -548,6 +556,30 @@ func TestGetStateMultipleKeysSplitsLargeReadsByBatchSize(t *testing.T) {
 		require.JSONEq(t, fmt.Sprintf(`{"balance":%d}`, i+1), string(values[i].Value), key)
 		require.Equal(t, version.NewHeight(1, uint64(i+1)), values[i].Version, key)
 	}
+}
+
+func TestApplyUpdatesKeepsEachRowsColumnsAcrossBatches(t *testing.T) {
+	// A batch size of 1 writes each row in its own INSERT. The ON CONFLICT clause
+	// names the columns of every row of the table in the block, so the write of x2
+	// must not clear the status that the write of x1 just set.
+	env := newSQLTestEnv(t, 1)
+	env.createTable(t, "assets")
+	env.exec(t, `ALTER TABLE %s ADD COLUMN status text`, env.table("assets"))
+
+	block1 := statedb.NewUpdateBatch()
+	block1.Put("assets", "x1", []byte(`{"status":"active"}`), version.NewHeight(1, 0))
+	block1.Put("assets", "x2", []byte(`{"status":"active"}`), version.NewHeight(1, 1))
+	block1.Put("assets", "x3", []byte(`{"status":"active"}`), version.NewHeight(1, 2))
+	require.NoError(t, env.db.ApplyUpdates(block1, version.NewHeight(1, 2)))
+
+	block2 := statedb.NewUpdateBatch()
+	block2.Put("assets", "x1", []byte(`{"status":"frozen"}`), version.NewHeight(2, 0))
+	block2.Put("assets", "x2", []byte(`{"owner":"o"}`), version.NewHeight(2, 1))
+	require.NoError(t, env.db.ApplyUpdates(block2, version.NewHeight(2, 1)))
+
+	require.Equal(t, "frozen", *env.status(t, "x1"))
+	require.Nil(t, env.status(t, "x2"))
+	require.Equal(t, "active", *env.status(t, "x3"))
 }
 
 func TestSetFillsColumnsFromTheJSONValue(t *testing.T) {
